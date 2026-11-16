@@ -106,7 +106,10 @@ Every recording is also archived in `~/.speakrflow/`, numbered in order:
 `1.wav` with its transcript in `1.txt`, then `2.wav`/`2.txt`, and so on. If a
 transcription fails, its `.wav` is kept without a `.txt`.
 
-API keys live in `.env` (gitignored).
+API keys live in `.env` (gitignored). If there's no `.env` yet, just paste your
+Groq key into **Settings… → Groq API key** and click Save — SpeakrFlow creates
+the `.env` for you (`~/Library/Application Support/SpeakrFlow/.env` for the
+`.app`). On first launch without a key, Settings opens automatically.
 
 Diagnostics are saved to `~/Library/Logs/SpeakrFlow/app.log` (rotated automatically).
 They include startup identity, recording failures, and API response codes, without

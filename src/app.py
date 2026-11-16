@@ -15,7 +15,7 @@ from Foundation import (
 )
 from PyObjCTools import AppHelper
 
-from . import archive, config, history, paste, settings_window, status, transcript_search
+from . import archive, config, env_file, history, paste, settings_window, status, transcript_search
 from .diagnostics import logger
 from .paths import ENV_FILE
 from .recorder import Recorder
@@ -89,6 +89,12 @@ class SpeakrFlowApp(rumps.App):
         self.hotkey_watchdog = rumps.Timer(self._check_hotkey, 30)
         self.hotkey_watchdog.start()
 
+        # First run with no key: open Settings so the user can paste one in.
+        # Saving it there creates the .env automatically.
+        if self.cfg["provider"] == "groq" and not env_file.get_key("GROQ_API_KEY"):
+            self._first_run_timer = rumps.Timer(self._prompt_for_key, 1)
+            self._first_run_timer.start()
+
         self._activity_token = None
         self._prevent_app_nap()
         self._wake_observer = _WakeObserver.alloc().initWithHandler_(self._on_wake)
@@ -98,6 +104,10 @@ class SpeakrFlowApp(rumps.App):
             NSWorkspaceDidWakeNotification,
             None,
         )
+
+    def _prompt_for_key(self, timer):
+        timer.stop()
+        self.open_settings(None)
 
     def _prevent_app_nap(self):
         """App Nap can throttle us enough that macOS kills the event tap."""

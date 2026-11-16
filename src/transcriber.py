@@ -129,7 +129,7 @@ def transcribe(wav_buffer, provider, model, language="", prompt=""):
         url = GROQ_URL
         key = os.environ.get("GROQ_API_KEY")
         if not key:
-            raise TranscriptionError("GROQ_API_KEY not set in .env")
+            raise TranscriptionError("No Groq API key — paste one in Settings…")
     elif provider == "openai":
         url = OPENAI_URL
         key = os.environ.get("OPENAI_API_KEY")

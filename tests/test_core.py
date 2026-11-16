@@ -387,3 +387,23 @@ class CaBundleTests(unittest.TestCase):
         3-day purge comes back."""
         source = Path("setup.py").read_text(encoding="utf-8")
         self.assertIn("certifi", source)
+
+
+class EnvFileTests(unittest.TestCase):
+    def test_set_key_creates_missing_env_and_updates_existing(self):
+        from src import env_file, paths
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "sub" / ".env"
+            with mock.patch.object(paths, "ENV_FILE", path), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                env_file.set_key("GROQ_API_KEY", " gsk_one ")
+                self.assertIn("GROQ_API_KEY=gsk_one", path.read_text())
+                self.assertIn("OPENAI_API_KEY=", path.read_text())
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(os.environ["GROQ_API_KEY"], "gsk_one")
+
+                env_file.set_key("GROQ_API_KEY", "gsk_two")
+                text = path.read_text()
+                self.assertEqual(text.count("GROQ_API_KEY="), 1)
+                self.assertIn("GROQ_API_KEY=gsk_two", text)
+

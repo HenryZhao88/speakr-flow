@@ -10,6 +10,7 @@ from AppKit import (
     NSWindowStyleMaskMiniaturizable,
     NSBackingStoreBuffered,
     NSTextField,
+    NSSecureTextField,
     NSPopUpButton,
     NSButton,
     NSScrollView,
@@ -20,7 +21,7 @@ from AppKit import (
     NSFloatingWindowLevel,
 )
 
-from . import config, history, hotkey, transcript_search
+from . import config, env_file, history, hotkey, transcript_search
 from .input_devices import available_inputs
 from .diagnostics import logger
 from .paths import ENV_FILE
@@ -104,7 +105,7 @@ class SettingsController(NSObject):
 
     @objc.python_method
     def _build_window(self):
-        W, H = 540, 692
+        W, H = 540, 730
         style = (
             NSWindowStyleMaskTitled
             | NSWindowStyleMaskClosable
@@ -142,6 +143,15 @@ class SettingsController(NSObject):
         self._refresh_microphones()
         self.microphone_box.menu().setDelegate_(self)
         y -= 34
+
+        y -= 38
+        cv.addSubview_(self._label("Groq API key", 24, y))
+        self.groq_key_field = NSSecureTextField.alloc().initWithFrame_(
+            NSMakeRect(160, y - 2, 260, 22),
+        )
+        self.groq_key_field.setStringValue_(env_file.get_key("GROQ_API_KEY"))
+        self.groq_key_field.setPlaceholderString_("gsk_… from console.groq.com/keys")
+        cv.addSubview_(self.groq_key_field)
 
         y -= 38
         cv.addSubview_(self._label("Model", 24, y))
@@ -353,6 +363,14 @@ class SettingsController(NSObject):
             pass
         new_cfg["auto_paste"] = bool(self.autopaste.state())
         new_cfg["play_sounds"] = bool(self.sounds.state())
+
+        groq_key = str(self.groq_key_field.stringValue()).strip()
+        if groq_key and groq_key != env_file.get_key("GROQ_API_KEY"):
+            try:
+                path = env_file.set_key("GROQ_API_KEY", groq_key)
+                logger.info("Saved GROQ_API_KEY to %s", path)
+            except OSError:
+                logger.exception("Could not write .env")
 
         self._save_history_edits()
         config.save(new_cfg)
