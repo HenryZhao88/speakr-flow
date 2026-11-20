@@ -7,6 +7,7 @@ A free, local Wispr Flow clone for macOS. Hold a key, talk, release — it trans
 - Release to transcribe (Groq's `whisper-large-v3-turbo` by default — fast and basically free)
 - There is no minimum recording length; silence is skipped.
 - The result is pasted at your cursor and saved to history
+- Whatever was on your clipboard before (text, images, files) is put back right after the paste
 
 ## Setup
 
