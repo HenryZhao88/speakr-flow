@@ -59,6 +59,7 @@ The icon shows what the app is doing:
 
 Click the 🎙 icon for:
 - **Status** line (Idle / Recording… / Finishing recording… / Transcribing…) and the result of the last attempt (✓/⚠ with time and details)
+- **Retry Last Recording** — re-sends the newest recording if its transcription failed (network error, VPN block, empty result), so you don't have to say it again
 - Recent transcriptions (click any to copy)
 - Clear history
 - **Search Transcripts…** — search everything you've ever dictated (also in Settings)

@@ -67,6 +67,18 @@ def save_transcript(text, number=None):
         return number
 
 
+def retryable_recording():
+    """(number, audio Path) for the newest recording if it never got a
+    transcript (transcription failed or came back empty), else None."""
+    files = _numbered_files()
+    if not files:
+        return None
+    newest = files[max(files)]
+    if "wav" in newest and "txt" not in newest:
+        return max(files), newest["wav"]
+    return None
+
+
 def _read_text(path):
     try:
         st = path.stat()

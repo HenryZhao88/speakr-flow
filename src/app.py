@@ -1,3 +1,4 @@
+import io
 import sys
 import threading
 import time
@@ -163,6 +164,8 @@ class SpeakrFlowApp(rumps.App):
     def _finish_attempt(self, ok, detail):
         self.last_item.title = status.last_line(ok, detail, time.time())
         self._set_state("idle")
+        # Refreshes history and whether "Retry Last Recording" is enabled.
+        self._rebuild_menu()
 
     # ---------- menu ----------
 
@@ -171,6 +174,10 @@ class SpeakrFlowApp(rumps.App):
         # .add() on it, never reassign — keeps type checkers from getting confused.
         self.menu.add(self.status_item)
         self.menu.add(self.last_item)
+        retry = rumps.MenuItem("Retry Last Recording")
+        # Only clickable when the newest recording never got a transcript.
+        retry.set_callback(self.retry_last if archive.retryable_recording() else None)
+        self.menu.add(retry)
         self.menu.add(rumps.separator)
 
         self.provider_menu = rumps.MenuItem("Provider")
@@ -304,30 +311,61 @@ class SpeakrFlowApp(rumps.App):
         # Closing the mic is a separate stage from the network request.
         self._set_state_later("finishing")
 
+        def load():
+            wav, skip_reason = self.recorder.stop()
+            if wav is None:
+                logger.info("Recording skipped: %s", skip_reason)
+                return None, None, f"skipped: {skip_reason}"
+
+            # Save a copy to Downloads so the user can see it while processing
+            from .paths import RECORDING_FILE
+            try:
+                with open(RECORDING_FILE, "wb") as f:
+                    f.write(wav.getvalue())
+            except Exception as e:
+                logger.warning("Failed to save recording copy: %s", e)
+
+            archive_number = None
+            try:
+                archive_number = archive.save_recording(wav.getvalue())
+                logger.info("Archived recording #%d", archive_number)
+            except Exception as e:
+                logger.warning("Failed to archive recording: %s", e)
+            return wav, archive_number, ""
+
+        self._start_transcription(cfg, load)
+
+    def retry_last(self, _):
+        """Re-send the newest archived recording whose transcription failed."""
+        with self._state_lock:
+            if self.busy or self.recording:
+                return
+            target = archive.retryable_recording()
+            if target is None:
+                return
+            self.busy = True
+            cfg = dict(self.cfg)
+        number, audio_path = target
+        logger.info("Retrying archived recording #%d", number)
+
+        def load():
+            return io.BytesIO(audio_path.read_bytes()), number, ""
+
+        self._start_transcription(cfg, load)
+
+    def _start_transcription(self, cfg, load):
+        """Run load() -> (wav or None, archive number, skip detail), then
+        transcribe, archive, and paste on a background thread. The caller must
+        already have set self.busy."""
+
         def worker():
             ok = False
             detail = ""
             archive_number = None
             try:
-                wav, skip_reason = self.recorder.stop()
+                wav, archive_number, detail = load()
                 if wav is None:
-                    logger.info("Recording skipped: %s", skip_reason)
-                    detail = f"skipped: {skip_reason}"
                     return
-
-                # Save a copy to Downloads so the user can see it while processing
-                from .paths import RECORDING_FILE
-                try:
-                    with open(RECORDING_FILE, "wb") as f:
-                        f.write(wav.getvalue())
-                except Exception as e:
-                    logger.warning("Failed to save recording copy: %s", e)
-
-                try:
-                    archive_number = archive.save_recording(wav.getvalue())
-                    logger.info("Archived recording #%d", archive_number)
-                except Exception as e:
-                    logger.warning("Failed to archive recording: %s", e)
 
                 self._set_state_later("transcribing")
                 text = transcribe(
@@ -349,9 +387,6 @@ class SpeakrFlowApp(rumps.App):
                     archive.save_transcript(text, archive_number)
                 except Exception as e:
                     logger.warning("Failed to archive transcript: %s", e)
-                # NSMenu changes from a background thread don't flush reliably.
-                # Bounce the rebuild onto the main run loop so Cocoa sees it.
-                AppHelper.callAfter(self._rebuild_menu)
                 if cfg["auto_paste"]:
                     try:
                         paste.paste_text(text)
@@ -364,7 +399,7 @@ class SpeakrFlowApp(rumps.App):
                 detail = str(e)
                 self._error(detail)
             except Exception as e:
-                logger.exception("Recording worker failed")
+                logger.exception("Transcription worker failed")
                 detail = f"Unexpected: {e}"
                 self._error(detail)
             finally:
@@ -378,6 +413,8 @@ class SpeakrFlowApp(rumps.App):
 
                 with self._state_lock:
                     self.busy = False
+                # NSMenu changes from a background thread don't flush reliably,
+                # so the menu rebuild happens in _finish_attempt on the main loop.
                 AppHelper.callAfter(self._finish_attempt, ok, detail)
                 if archive_number is not None:
                     AppHelper.callAfter(transcript_search.refresh_if_open)

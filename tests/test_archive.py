@@ -33,6 +33,24 @@ class ArchiveTests(unittest.TestCase):
 
         self.assertEqual(archive.save_recording(b"x"), 8)
 
+    def test_retryable_recording_is_the_newest_without_a_transcript(self):
+        self.assertIsNone(archive.retryable_recording())
+        first = archive.save_recording(b"one")
+        archive.save_transcript("fine", first)
+        self.assertIsNone(archive.retryable_recording())
+
+        failed = archive.save_recording(b"two")
+        self.assertEqual(archive.retryable_recording(), (failed, self.dir / "2.wav"))
+
+        archive.save_transcript("retried", failed)
+        self.assertIsNone(archive.retryable_recording())
+
+    def test_older_failures_are_not_retryable_once_a_newer_one_succeeds(self):
+        archive.save_recording(b"failed")
+        newer = archive.save_recording(b"ok")
+        archive.save_transcript("ok", newer)
+        self.assertIsNone(archive.retryable_recording())
+
     def test_failed_transcription_keeps_audio_and_next_number_moves_on(self):
         archive.save_recording(b"x")          # transcription failed: no 1.txt
         self.assertEqual(archive.save_transcript("no audio"), 2)
