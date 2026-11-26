@@ -3,6 +3,7 @@ import re
 import time
 import requests
 
+from . import local_whisper
 from .certs import ca_bundle
 from .diagnostics import logger
 
@@ -26,9 +27,68 @@ HALLUCINATIONS = {
 }
 
 
-def _is_hallucination(text):
+# Whisper's prompt is not an instruction: it is treated as the text that came
+# just before this clip, and the model continues in the same languages and
+# script. With no language pinned, a prompt that already switches between
+# English, Cantonese, Mandarin and Japanese keeps each one in its own writing
+# (咗/嚟/畀 for Cantonese, kana for Japanese) instead of translating to English
+# or flattening Cantonese into written Mandarin. Traditional characters, since
+# that is what Cantonese is written in.
+MIXED_LANGUAGE_PRIMER = "OK, 我哋今晚食咩好呀？我們明天見。じゃあ、また明日ね。"
+
+# Han, kana, and CJK/fullwidth punctuation. Hangul is left out: Korean puts
+# spaces between words.
+_CJK = r"\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef"
+_SPACE_BETWEEN_CJK = re.compile(rf"(?<=[{_CJK}])[ \t]+(?=[{_CJK}])")
+# whisper.cpp writes ASCII commas inside Chinese (講緊廣東話,佢); the API writes
+# full-width ones. Only converted between Chinese/Japanese text (or at the end),
+# so "我煲咗湯, and then" keeps its English comma. Periods are left alone:
+# "..." and decimals make them ambiguous.
+_HAN_KANA = r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_ASCII_PUNCT_IN_CJK = re.compile(rf"(?<=[{_HAN_KANA}])([,!?;:])[ \t]*(?=[{_HAN_KANA}]|$)")
+_FULL_WIDTH = {",": "，", "!": "！", "?": "？", ";": "；", ":": "："}
+
+
+def _build_prompt(language, prompt, multilingual=True):
+    if language or not multilingual:
+        return prompt
+    return f"{MIXED_LANGUAGE_PRIMER} {prompt}".strip()
+
+
+def _tidy(text):
+    """Whisper sometimes spaces out Chinese and Japanese word by word
+    (你今晚 返 唔 返 嚟); those languages are written without spaces."""
+    text = _ASCII_PUNCT_IN_CJK.sub(lambda m: _FULL_WIDTH[m.group(1)], text)
+    return _SPACE_BETWEEN_CJK.sub("", text).strip()
+
+
+# Subtitle credits Whisper invents on noise, in any language. A transcript
+# containing one of these is the credit line, not something you said.
+HALLUCINATION_MARKERS = (
+    "amara.org",
+    "subtitles by",
+    "請不吝點贊",
+    "请不吝点赞",
+    "ご視聴ありがとうございました",
+)
+
+
+def _squash(text):
+    return re.sub(r"[^\w]", "", text).lower()
+
+
+def _is_hallucination(text, multilingual=True):
     normalized = re.sub(r"[^\w\s]", "", text).strip().lower()
-    return normalized in HALLUCINATIONS or text.strip().lower() in HALLUCINATIONS
+    if normalized in HALLUCINATIONS or text.strip().lower() in HALLUCINATIONS:
+        return True
+    lowered = text.lower()
+    if any(marker in lowered for marker in HALLUCINATION_MARKERS):
+        return True
+    if not multilingual:
+        return False
+    # On near-silence Whisper can repeat the tail of its prompt back.
+    squashed = _squash(text)
+    return bool(squashed) and squashed in _squash(MIXED_LANGUAGE_PRIMER)
 
 
 class TranscriptionError(Exception):
@@ -124,8 +184,41 @@ def _post_with_retries(url, key, files, data, provider="the provider"):
     raise TranscriptionError(f"Network error: {last_error}")
 
 
-def transcribe(wav_buffer, provider, model, language="", prompt=""):
-    if provider == "groq":
+# A long recording on a laptop can take a minute or more to transcribe locally.
+LOCAL_TIMEOUT = (5, 600)
+
+
+def _post_local(files, data, multilingual):
+    """POST to the bundled whisper-server, starting it if needed. If the
+    server died since the last request, the first attempt fails to connect
+    and the second starts a fresh one."""
+    mode = "multilingual" if multilingual else "english"
+    for attempt in (1, 2):
+        try:
+            url = local_whisper.server.url(mode)
+        except local_whisper.LocalWhisperError as e:
+            raise TranscriptionError(str(e)) from e
+        files["file"][1].seek(0)
+        try:
+            logger.info("Transcription request provider=local model=%s attempt=%d",
+                        data.get("model"), attempt)
+            response = requests.post(url, files=files, data=data, timeout=LOCAL_TIMEOUT)
+        except requests.RequestException as e:
+            logger.warning("Local whisper-server request failed: %s", e)
+            if attempt == 2:
+                raise TranscriptionError(f"Local transcription failed: {e}") from e
+            continue
+        logger.info("Transcription response provider=local status=%s", response.status_code)
+        if response.ok:
+            return response
+        raise TranscriptionError(f"Local whisper-server error {response.status_code}: "
+                                 f"{_error_body(response)}")
+
+
+def transcribe(wav_buffer, provider, model, language="", prompt="", multilingual=True):
+    if provider == "local":
+        url = key = None
+    elif provider == "groq":
         url = GROQ_URL
         key = os.environ.get("GROQ_API_KEY")
         if not key:
@@ -142,20 +235,30 @@ def transcribe(wav_buffer, provider, model, language="", prompt=""):
     data = {"model": model, "response_format": "json"}
     if language:
         data["language"] = language
+    prompt = _build_prompt(language, prompt, multilingual)
     if prompt:
         data["prompt"] = prompt
 
-    response = _post_with_retries(url, key, files, data, provider=provider)
+    if provider == "local":
+        response = _post_local(files, data, multilingual)
+    else:
+        response = _post_with_retries(url, key, files, data, provider=provider)
     try:
         payload = response.json()
     except ValueError as e:
         raise TranscriptionError("Transcription provider returned invalid JSON") from e
 
-    text = str(payload.get("text", "")).strip()
+    text = str(payload.get("text", ""))
+    if provider == "local":
+        # whisper.cpp returns one line per segment, and a segment can start
+        # with the punctuation that ends the previous one ("See\n, like").
+        text = re.sub(r"\s*\n\s*(?=[,.!?;:，。！？；：、])", "", text)
+        text = re.sub(r"\s*\n\s*", " ", text)
+    text = _tidy(text)
     if not text:
         logger.info("Transcription provider returned empty text")
         return ""
-    if _is_hallucination(text):
+    if _is_hallucination(text, multilingual):
         logger.info("Transcript suppressed by phrase filter: characters=%d", len(text))
         return ""
     return text

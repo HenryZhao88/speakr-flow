@@ -5,14 +5,18 @@ from .paths import CONFIG_FILE
 
 DEFAULTS = {
     "provider": "groq",                      # "groq" or "openai"
-    "model": "whisper-large-v3-turbo",       # groq default; openai uses "whisper-1"
+    # Full v3, not turbo: turbo rewrites spoken Cantonese as written Mandarin
+    # and handles mid-sentence language switches worse. Same speed on Groq.
+    "model": "whisper-large-v3",             # groq default; openai uses "whisper-1"
     "hotkey": "right_option",                # see hotkey.py for valid values
     "input_device_uid": None,                # None follows the live macOS default
     "input_device_name": "",                 # display name when the mic is disconnected
     "auto_paste": True,                      # paste transcription at cursor
     "play_sounds": True,                     # start/stop chimes
-    "language": "",                          # blank = auto-detect
+    "language": "",                          # blank = auto-detect, mixed languages OK
     "prompt": "",                            # optional context prompt for Whisper
+    "mode": "multilingual",                  # "multilingual" or "english"; switch from the menu bar
+    "engine": "online",                      # "online" (provider API) or "local" (whisper.cpp)
     "history_limit": 50,
 }
 
@@ -22,6 +26,39 @@ DEFAULT_MODELS = {
     "groq": DEFAULTS["model"],
     "openai": "whisper-1",
 }
+
+# Transcription modes, switched from the menu bar's Mode submenu.
+#   multilingual: the configured model plus a mixed-language primer, so English,
+#                 Cantonese and Mandarin each stay in their own script.
+#   english:      the original setup (turbo, no primer). Better when you only
+#                 speak English, since the primer can pull English toward Cantonese.
+MODES = ("multilingual", "english")
+MODE_LABELS = {
+    "multilingual": "Multilingual (English + 廣東話 + 普通話)",
+    "english": "English",
+}
+ENGLISH_MODELS = {
+    "groq": "whisper-large-v3-turbo",
+    "openai": "whisper-1",
+}
+
+
+ENGINES = ("online", "local")
+
+
+def provider_for(cfg):
+    """Where to send audio: the online provider, or "local" for whisper.cpp."""
+    return "local" if cfg["engine"] == "local" else cfg["provider"]
+
+
+def model_for(cfg):
+    """The model to use for the current engine and mode."""
+    if cfg["engine"] == "local":
+        from .local_whisper import MODEL_FILES
+        return MODEL_FILES[cfg["mode"]]
+    if cfg["mode"] == "english":
+        return ENGLISH_MODELS[cfg["provider"]]
+    return cfg["model"]
 
 
 def normalize(data):
@@ -49,6 +86,10 @@ def normalize(data):
     cfg["input_device_name"] = str(cfg.get("input_device_name") or "") if cfg["input_device_uid"] else ""
     cfg["language"] = str(cfg.get("language") or "").strip()
     cfg["prompt"] = str(cfg.get("prompt") or "").strip()
+    if cfg.get("mode") not in MODES:
+        cfg["mode"] = DEFAULTS["mode"]
+    if cfg.get("engine") not in ENGINES:
+        cfg["engine"] = DEFAULTS["engine"]
     cfg["auto_paste"] = bool(cfg.get("auto_paste"))
     cfg["play_sounds"] = bool(cfg.get("play_sounds"))
     try:

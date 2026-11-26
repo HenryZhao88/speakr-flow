@@ -4,7 +4,8 @@ A free, local Wispr Flow clone for macOS. Hold a key, talk, release — it trans
 
 ## How it works
 - Hold the configured key (default: **Right Option**) to record
-- Release to transcribe (Groq's `whisper-large-v3-turbo` by default — fast and basically free)
+- Release to transcribe (Groq's `whisper-large-v3` by default — fast and basically free)
+- Speak any mix of languages in one clip — e.g. English, Cantonese, Mandarin and Japanese — and each comes out in its own writing (Chinese characters, kana), not translated to English
 - There is no minimum recording length; silence is skipped.
 - The result is pasted at your cursor and saved to history
 - Whatever was on your clipboard before (text, images, files) is put back right after the paste
@@ -85,9 +86,54 @@ never changed.
 
 ## Providers
 
-Default: **Groq** with `whisper-large-v3-turbo`. Sign up at https://console.groq.com — has a generous free tier.
+Default: **Groq** with `whisper-large-v3`. Sign up at https://console.groq.com — has a generous free tier.
+`whisper-large-v3-turbo` is about as fast on Groq, but it rewrites spoken
+Cantonese as standard written Chinese and handles switching languages mid-sentence worse.
 
 Alt: **OpenAI** with `whisper-1`. Switch in Settings.
+
+## Languages
+
+Leave **Language** blank in Settings to auto-detect. It handles several
+languages in one clip: switch between English, Cantonese, Mandarin, Japanese and
+others mid-sentence, and each part is written in its own script. Cantonese comes
+out as written Cantonese (咗, 嚟, 畀) in Traditional characters. Set a language
+code (e.g. `ja`) only if you always speak just that one language.
+
+Click the menu bar icon to switch **Mode**:
+
+- **Multilingual** (the default) uses the model set in Settings
+  (`whisper-large-v3`) with a mixed-language context prompt.
+- **English** is the original setup: `whisper-large-v3-turbo` on Groq, without
+  the mixed-language prompt. Use it when you're only speaking English and
+  Multilingual mode turns some of your English into Chinese.
+
+The mode is saved straight away and applies to the next recording.
+
+## Local mode (no internet)
+
+Under **Engine** in the menu bar, pick **Local (on this Mac)** to run Whisper
+with [whisper.cpp](https://github.com/ggml-org/whisper.cpp) instead of Groq.
+Nothing leaves your Mac, and no API key is needed.
+
+- Needs `brew install whisper-cpp` once.
+- Uses the same open models Groq runs, 5-bit quantized: `large-v3` (1.1 GB) for
+  Multilingual and `large-v3-turbo` (0.6 GB) for English. The first time you
+  pick a mode in Local, its model downloads to
+  `~/Library/Application Support/SpeakrFlow/models/`, with progress shown in
+  the menu.
+- Multilingual works exactly as it does online, with the same context prompt
+  and auto-detection.
+- SpeakrFlow keeps a `whisper-server` process running with the model loaded,
+  listening only on 127.0.0.1. It uses about 1.5 GB of memory and stops when
+  you switch back to Online or quit. On an M4 a short dictation takes about
+  2–3 seconds, compared with under a second on Groq.
+
+The **Context prompt** is not an instruction. Whisper reads it as text that came
+just before your recording and carries on in the same style. Use it for
+spellings, such as names and jargon (`SpeakrFlow, Groq, 譚詠麟`). A sentence
+written in English, like "Never add thank you", pushes the model toward English
+and can make it translate everything you say into English.
 
 ## Searching transcripts
 

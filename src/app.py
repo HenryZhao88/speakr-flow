@@ -1,3 +1,4 @@
+import atexit
 import io
 import sys
 import threading
@@ -16,7 +17,8 @@ from Foundation import (
 )
 from PyObjCTools import AppHelper
 
-from . import archive, config, env_file, history, paste, settings_window, status, transcript_search
+from . import (archive, config, env_file, history, local_whisper, paste, settings_window,
+               status, transcript_search)
 from .diagnostics import logger
 from .paths import ENV_FILE
 from .recorder import Recorder
@@ -84,6 +86,12 @@ class SpeakrFlowApp(rumps.App):
         self.last_item = rumps.MenuItem("Last: —")
         self.last_item.set_callback(None)
         self._status_timer = rumps.Timer(self._tick_transcribing, 1)
+        # Local mode: model downloads in flight (mode -> status text).
+        self._downloads = {}
+        self._downloads_lock = threading.Lock()
+        self.download_item = None
+        local_whisper.kill_stale_server()
+        atexit.register(local_whisper.server.stop)
 
         self._build_menu()
         self._start_hotkey()
@@ -92,12 +100,15 @@ class SpeakrFlowApp(rumps.App):
 
         # First run with no key: open Settings so the user can paste one in.
         # Saving it there creates the .env automatically.
-        if self.cfg["provider"] == "groq" and not env_file.get_key("GROQ_API_KEY"):
+        if (self.cfg["engine"] == "online" and self.cfg["provider"] == "groq"
+                and not env_file.get_key("GROQ_API_KEY")):
             self._first_run_timer = rumps.Timer(self._prompt_for_key, 1)
             self._first_run_timer.start()
 
         self._activity_token = None
         self._prevent_app_nap()
+        if self.cfg["engine"] == "local":
+            self._prepare_local()
         self._wake_observer = _WakeObserver.alloc().initWithHandler_(self._on_wake)
         NSWorkspace.sharedWorkspace().notificationCenter().addObserver_selector_name_object_(
             self._wake_observer,
@@ -188,6 +199,10 @@ class SpeakrFlowApp(rumps.App):
 
         self.menu.add(self.provider_menu)
         self.menu.add(rumps.separator)
+        self._add_mode_items()
+        self.menu.add(rumps.separator)
+        self._add_engine_items()
+        self.menu.add(rumps.separator)
         self._add_history_items()
         self.menu.add(rumps.separator)
         self.menu.add(rumps.MenuItem("Clear History", callback=self.clear_history))
@@ -196,7 +211,119 @@ class SpeakrFlowApp(rumps.App):
         self.menu.add(rumps.MenuItem("Search Transcripts…", callback=self.open_search))
         self.menu.add(rumps.MenuItem("Settings…", callback=self.open_settings))
         self.menu.add(rumps.MenuItem("Call Microphone Mode…", callback=self.open_microphone_mode))
-        self.menu.add(rumps.MenuItem("Quit SpeakrFlow", callback=rumps.quit_application))
+        self.menu.add(rumps.MenuItem("Quit SpeakrFlow", callback=self.quit))
+
+    def _add_mode_items(self):
+        """One click to switch modes, no Settings window."""
+        header = rumps.MenuItem("Mode")
+        header.set_callback(None)
+        self.menu.add(header)
+        for mode in config.MODES:
+            item = rumps.MenuItem(config.MODE_LABELS[mode], callback=self._make_mode_cb(mode))
+            item.state = 1 if self.cfg["mode"] == mode else 0
+            self.menu.add(item)
+
+    def _make_mode_cb(self, mode):
+        def cb(_):
+            self.cfg["mode"] = mode
+            self.cfg = config.save(self.cfg)
+            logger.info("Transcription mode set to %s", mode)
+            if self.cfg["engine"] == "local":
+                self._prepare_local()
+            self._rebuild_menu()
+        return cb
+
+    def _add_engine_items(self):
+        header = rumps.MenuItem("Engine")
+        header.set_callback(None)
+        self.menu.add(header)
+        labels = {
+            "online": f"Online ({self.cfg['provider'].capitalize()})",
+            "local": "Local (on this Mac)",
+        }
+        for engine in config.ENGINES:
+            item = rumps.MenuItem(labels[engine], callback=self._make_engine_cb(engine))
+            item.state = 1 if self.cfg["engine"] == engine else 0
+            self.menu.add(item)
+        self.download_item = None
+        status_text = self._download_status()
+        if status_text:
+            self.download_item = rumps.MenuItem(status_text)
+            self.download_item.set_callback(None)
+            self.menu.add(self.download_item)
+
+    def _make_engine_cb(self, engine):
+        def cb(_):
+            self.cfg["engine"] = engine
+            self.cfg = config.save(self.cfg)
+            logger.info("Transcription engine set to %s", engine)
+            if engine == "local":
+                self._prepare_local()
+            else:
+                # Frees the ~1.5 GB the loaded model holds.
+                threading.Thread(target=local_whisper.server.stop, daemon=True).start()
+            self._rebuild_menu()
+        return cb
+
+    # ---------- local whisper.cpp ----------
+
+    def _download_status(self):
+        with self._downloads_lock:
+            return next(iter(self._downloads.values()), "")
+
+    def _show_download_status(self):
+        """Main-thread only."""
+        text = self._download_status()
+        if bool(text) != bool(self.download_item):
+            self._rebuild_menu()
+        elif self.download_item:
+            self.download_item.title = text
+
+    def _prepare_local(self):
+        """Download the current mode's model if needed, then load it, in the
+        background so the first local recording doesn't wait for either."""
+        mode = self.cfg["mode"]
+        if not local_whisper.server_binary():
+            self._error("Local mode needs whisper.cpp. In Terminal run: brew install whisper-cpp")
+            return
+        with self._downloads_lock:
+            if mode in self._downloads:
+                return
+            if not local_whisper.model_path(mode).exists():
+                self._downloads[mode] = "Downloading local model…"
+
+        def progress(done, total):
+            pct = int(done * 100 / total) if total else 0
+            text = (f"Downloading local model… {pct}% of {total / 1e9:.1f} GB"
+                    if total else f"Downloading local model… {done / 1e6:.0f} MB")
+            with self._downloads_lock:
+                changed = self._downloads.get(mode) != text
+                self._downloads[mode] = text
+            if changed:
+                AppHelper.callAfter(self._show_download_status)
+
+        def worker():
+            try:
+                if not local_whisper.model_path(mode).exists():
+                    AppHelper.callAfter(self._show_download_status)
+                    local_whisper.download_model(mode, progress)
+                    AppHelper.callAfter(rumps.notification, "SpeakrFlow",
+                                        "Local model ready", "Transcription now runs on this Mac.")
+                if self.cfg["engine"] == "local" and self.cfg["mode"] == mode:
+                    local_whisper.server.url(mode)  # load it now, not on first use
+            except Exception as e:
+                logger.exception("Preparing local mode failed")
+                self._error(f"Local mode: {e}")
+            finally:
+                with self._downloads_lock:
+                    self._downloads.pop(mode, None)
+                AppHelper.callAfter(self._show_download_status)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def quit(self, _):
+        local_whisper.server.stop()
+        rumps.quit_application()
 
     def _add_history_items(self):
         """Append history items in their current spot in the menu."""
@@ -370,10 +497,11 @@ class SpeakrFlowApp(rumps.App):
                 self._set_state_later("transcribing")
                 text = transcribe(
                     wav,
-                    provider=cfg["provider"],
-                    model=cfg["model"],
+                    provider=config.provider_for(cfg),
+                    model=config.model_for(cfg),
                     language=cfg["language"],
                     prompt=cfg["prompt"],
+                    multilingual=cfg["mode"] == "multilingual",
                 )
                 if not text:
                     logger.info("Skipped: empty transcript")
@@ -397,6 +525,10 @@ class SpeakrFlowApp(rumps.App):
                     pyperclip.copy(text)
             except TranscriptionError as e:
                 detail = str(e)
+                downloading = self._download_status()
+                if cfg["engine"] == "local" and downloading:
+                    detail = (f"{downloading} Your recording is saved: use "
+                              "Retry Last Recording once the download finishes.")
                 self._error(detail)
             except Exception as e:
                 logger.exception("Transcription worker failed")

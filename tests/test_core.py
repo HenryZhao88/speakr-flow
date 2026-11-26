@@ -59,6 +59,25 @@ class ConfigTests(unittest.TestCase):
             config.DEFAULT_MODELS["groq"],
         )
 
+    def test_mode_picks_the_model_and_falls_back_to_multilingual(self):
+        cfg = config.normalize({"mode": "nonsense"})
+        self.assertEqual(cfg["mode"], "multilingual")
+        self.assertEqual(config.model_for(cfg), cfg["model"])
+        cfg = config.normalize({"mode": "english"})
+        self.assertEqual(config.model_for(cfg), "whisper-large-v3-turbo")
+        cfg = config.normalize({"mode": "english", "provider": "openai"})
+        self.assertEqual(config.model_for(cfg), "whisper-1")
+
+    def test_local_engine_uses_whisper_cpp_models(self):
+        cfg = config.normalize({"engine": "bogus"})
+        self.assertEqual(cfg["engine"], "online")
+        self.assertEqual(config.provider_for(cfg), "groq")
+        cfg = config.normalize({"engine": "local"})
+        self.assertEqual(config.provider_for(cfg), "local")
+        self.assertEqual(config.model_for(cfg), "ggml-large-v3-q5_0.bin")
+        cfg = config.normalize({"engine": "local", "mode": "english"})
+        self.assertEqual(config.model_for(cfg), "ggml-large-v3-turbo-q5_0.bin")
+
 
 class HistoryTests(unittest.TestCase):
     def test_add_trims_and_coerces_entries(self):
@@ -126,6 +145,137 @@ class TranscriberTests(unittest.TestCase):
                 with self.assertRaises(transcriber.TranscriptionError) as caught:
                     transcriber.transcribe(io.BytesIO(b"audio"), "groq", "m")
         return str(caught.exception)
+
+    def _sent_data(self, language="", prompt="", reply="hello", multilingual=True):
+        """Run a successful transcribe() and return (form data sent, text)."""
+        sent = {}
+
+        class Response:
+            ok = True
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"text": reply}
+
+        def fake_post(url, headers, files, data, timeout, verify):
+            sent.update(data)
+            return Response()
+
+        with mock.patch.dict(os.environ, {"GROQ_API_KEY": "key"}, clear=True):
+            with mock.patch.object(transcriber.requests, "post", side_effect=fake_post):
+                text = transcriber.transcribe(io.BytesIO(b"audio"), "groq", "m",
+                                              language=language, prompt=prompt,
+                                              multilingual=multilingual)
+        return sent, text
+
+    def test_auto_language_primes_for_mixed_languages(self):
+        """With no language pinned, the prompt must already mix scripts so
+        Whisper keeps Cantonese/Mandarin/Japanese in their own characters
+        instead of translating to English. The user's prompt goes last,
+        where Whisper weighs it most."""
+        sent, _ = self._sent_data(prompt="SpeakrFlow")
+        self.assertNotIn("language", sent)
+        self.assertTrue(sent["prompt"].startswith(transcriber.MIXED_LANGUAGE_PRIMER))
+        self.assertTrue(sent["prompt"].endswith("SpeakrFlow"))
+
+    def test_pinned_language_sends_only_the_users_prompt(self):
+        sent, _ = self._sent_data(language="ja", prompt="SpeakrFlow")
+        self.assertEqual(sent["language"], "ja")
+        self.assertEqual(sent["prompt"], "SpeakrFlow")
+        sent, _ = self._sent_data(language="en")
+        self.assertNotIn("prompt", sent)
+
+    def test_english_mode_sends_no_primer_and_keeps_short_replies(self):
+        """English mode is the pre-multilingual setup: only the user's own
+        prompt, and a plain "OK." isn't mistaken for a primer echo."""
+        sent, _ = self._sent_data(prompt="SpeakrFlow", multilingual=False)
+        self.assertEqual(sent["prompt"], "SpeakrFlow")
+        sent, _ = self._sent_data(multilingual=False)
+        self.assertNotIn("prompt", sent)
+        _, text = self._sent_data(reply="OK.", multilingual=False)
+        self.assertEqual(text, "OK.")
+        _, text = self._sent_data(reply="Thank you.", multilingual=False)
+        self.assertEqual(text, "")
+
+    def _local(self, reply, multilingual=True, fail_first=False):
+        """Run transcribe() against a fake whisper-server; returns
+        (form data sent, text, modes the server was asked for)."""
+        sent, modes, calls = {}, [], []
+
+        class Response:
+            ok = True
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"text": reply}
+
+        def fake_post(url, files, data, timeout):
+            calls.append(url)
+            if fail_first and len(calls) == 1:
+                raise transcriber.requests.ConnectionError("server gone")
+            sent.update(data)
+            return Response()
+
+        def fake_url(mode):
+            modes.append(mode)
+            return "http://127.0.0.1:1/inference"
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(transcriber.local_whisper.server, "url", side_effect=fake_url), \
+                mock.patch.object(transcriber.requests, "post", side_effect=fake_post):
+            text = transcriber.transcribe(io.BytesIO(b"audio"), "local", "ggml.bin",
+                                          multilingual=multilingual)
+        return sent, text, modes
+
+    def test_local_needs_no_key_and_keeps_the_primer(self):
+        sent, text, modes = self._local(
+            " So now I'm speaking in English and it should be able to\n register this.\n"
+            " 但係而家我講緊 廣東話,\n 佢都可以識得。\n")
+        self.assertEqual(modes, ["multilingual"])
+        self.assertTrue(sent["prompt"].startswith(transcriber.MIXED_LANGUAGE_PRIMER))
+        self.assertEqual(text, "So now I'm speaking in English and it should be able to "
+                               "register this. 但係而家我講緊廣東話，佢都可以識得。")
+
+    def test_local_segment_starting_with_punctuation_joins_without_a_space(self):
+        _, text, _ = self._local(" I think it's not catching the first part of what I say. See\n"
+                                 ", like now it's gonna start working, I think.\n")
+        self.assertEqual(text, "I think it's not catching the first part of what I say. "
+                               "See, like now it's gonna start working, I think.")
+        _, text, _ = self._local(" 我講緊廣東話\n，佢都識得\n。\n")
+        self.assertEqual(text, "我講緊廣東話，佢都識得。")
+
+    def test_local_english_mode_and_restart_after_a_dead_server(self):
+        sent, text, modes = self._local(" Hello there.\n", multilingual=False, fail_first=True)
+        self.assertEqual(modes, ["english", "english"])
+        self.assertNotIn("prompt", sent)
+        self.assertEqual(text, "Hello there.")
+
+    def test_local_missing_model_is_a_transcription_error(self):
+        err = transcriber.local_whisper.LocalWhisperError("not downloaded")
+        with mock.patch.object(transcriber.local_whisper.server, "url", side_effect=err):
+            with self.assertRaises(transcriber.TranscriptionError):
+                transcriber.transcribe(io.BytesIO(b"audio"), "local", "ggml.bin")
+
+    def test_removes_spaces_inside_chinese_and_japanese_only(self):
+        _, text = self._sent_data(
+            reply="你今晚 返 唔 返 嚟食飯呀。 And then he said, 今日は とても 楽しかった。")
+        self.assertEqual(text, "你今晚返唔返嚟食飯呀。 And then he said, 今日はとても楽しかった。")
+        _, text = self._sent_data(reply="真的假的? 我煲咗湯, and then 佢話:好呀!")
+        self.assertEqual(text, "真的假的？我煲咗湯, and then 佢話：好呀！")
+        _, text = self._sent_data(reply="오늘 날씨가 좋네요")
+        self.assertEqual(text, "오늘 날씨가 좋네요")
+
+    def test_suppresses_subtitle_credits_and_prompt_echoes(self):
+        for reply in ("Subtitles by the Amara.org community",
+                      "字幕由Amara.org社區提供",
+                      "ご視聴ありがとうございました",
+                      "我們明天見。"):
+            _, text = self._sent_data(reply=reply)
+            self.assertEqual(text, "", reply)
+        _, text = self._sent_data(reply="我們今晚食咩好呀？去飲茶啦。")
+        self.assertEqual(text, "我們今晚食咩好呀？去飲茶啦。")
 
     def test_network_block_403_explains_the_vpn(self):
         """Groq answers a healthy upload from a VPN exit IP with this 403.

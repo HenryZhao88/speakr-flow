@@ -162,7 +162,7 @@ class SettingsController(NSObject):
         cv.addSubview_(self._label("Language", 24, y))
         self.lang_field = self._text(self.cfg["language"], 160, y - 2, w=120)
         cv.addSubview_(
-            self._label("(blank = auto-detect)", 290, y, w=180),
+            self._label("(blank = auto, mixed languages OK)", 290, y, w=230),
         )
         cv.addSubview_(self.lang_field)
 
@@ -349,7 +349,9 @@ class SettingsController(NSObject):
         self.window.makeKeyAndOrderFront_(None)
 
     def save_(self, sender):
-        new_cfg = dict(self.cfg)
+        # Start from the saved config, not the copy loaded when this window
+        # opened: the menu bar may have switched mode or provider since.
+        new_cfg = config.load()
         microphone = self._selected_microphone()
         new_cfg["input_device_uid"] = microphone["uid"]
         new_cfg["input_device_name"] = microphone["name"] if microphone["uid"] else ""
