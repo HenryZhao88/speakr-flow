@@ -16,6 +16,7 @@ NATIVE = Path(__file__).resolve().parent / "build" / "native" / "libvoice_captur
 if "py2app" in sys.argv:
     subprocess.run([sys.executable, "scripts/build_native.py"], check=True)
 
+VERSION = "0.2.0"
 APP = ["run.py"]
 DATA_FILES = [("native", [str(NATIVE), str(NATIVE.with_name("SpeakrWhisper.app"))]), ("assets", [
     "assets/whisper-models.json",
@@ -30,8 +31,8 @@ OPTIONS = {
         "CFBundleName": "SpeakrFlow",
         "CFBundleDisplayName": "SpeakrFlow",
         "CFBundleIdentifier": "com.speakrflow.app",
-        "CFBundleVersion": "0.1.0",
-        "CFBundleShortVersionString": "0.1.0",
+        "CFBundleVersion": VERSION,
+        "CFBundleShortVersionString": VERSION,
         # LSUIElement hides the dock icon — this is a menu bar app.
         "LSUIElement": True,
         "NSMicrophoneUsageDescription":
@@ -59,6 +60,7 @@ OPTIONS = {
 setup(
     app=APP,
     name="SpeakrFlow",
+    version=VERSION,
     data_files=DATA_FILES,
     options={"py2app": OPTIONS},
     setup_requires=["py2app"],
