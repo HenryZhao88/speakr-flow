@@ -1,70 +1,56 @@
-"""Run Whisper on this Mac with whisper.cpp instead of a cloud API.
-
-A whisper-server process (from `brew install whisper-cpp`) is kept running
-with the model loaded, so each recording costs only inference time, not the
-second or two it takes to load a model. It listens on 127.0.0.1 only and
-speaks the same multipart form as Groq/OpenAI, answering {"text": ...}, so
-transcriber.py posts to it like any other provider.
-
-The models are the ggml conversions of the same open weights Groq runs, 5-bit
-quantized (accuracy is indistinguishable in practice, a third of the size).
-The multilingual primer works the same way locally: whisper.cpp takes the
-prompt as preceding text and auto-detects the language just like the API.
-"""
+"""Keep the local Core ML Whisper server warm across recordings."""
 import os
-import shutil
+from pathlib import Path
+import platform
 import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 
 import requests
+from AppKit import (NSWorkspace, NSWorkspaceLaunchAsync, NSWorkspaceLaunchConfigurationArguments,
+                    NSWorkspaceLaunchNewInstance, NSWorkspaceLaunchWithoutActivation,
+                    NSWorkspaceLaunchWithoutAddingToRecents)
+from Foundation import NSURL
 
+from .coreml_models import MODEL_FILES, download_model, model_path
 from .diagnostics import logger
-from .paths import DATA_DIR
+from .paths import DATA_DIR, PROJECT_ROOT
 
-MODELS_DIR = DATA_DIR / "models"
 PID_FILE = DATA_DIR / "whisper-server.pid"
 LOG_FILE = DATA_DIR / "whisper-server.log"
-
-# Mode -> ggml model file. Same split as online: full large-v3 for mixed
-# languages, turbo for English.
-MODEL_FILES = {
-    "multilingual": "ggml-large-v3-q5_0.bin",
-    "english": "ggml-large-v3-turbo-q5_0.bin",
-}
-_DOWNLOAD_BASE = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/"
-
-# The app gets launchd's bare PATH, not your shell's, so look where Homebrew
-# installs rather than trusting PATH alone.
-_SERVER_CANDIDATES = (
-    "/opt/homebrew/bin/whisper-server",
-    "/usr/local/bin/whisper-server",
-)
-STARTUP_TIMEOUT = 90
+# Core ML specializes each newly installed model for this Mac on first load.
+STARTUP_TIMEOUT = 600
 
 
 class LocalWhisperError(Exception):
     pass
 
 
-def model_path(mode):
-    return MODELS_DIR / MODEL_FILES[mode]
-
-
 def server_binary():
-    for candidate in _SERVER_CANDIDATES:
-        if os.access(candidate, os.X_OK):
-            return candidate
-    return shutil.which("whisper-server")
+    if getattr(sys, "frozen", False):
+        path = Path(sys.executable).parent.parent / "Resources" / "native"
+    else:
+        path = PROJECT_ROOT / "build" / "native"
+    path = path / "SpeakrWhisper.app" / "Contents" / "MacOS" / "SpeakrWhisper"
+    return str(path) if os.access(path, os.X_OK) else None
+
+
+def runtime_requirement():
+    if platform.machine() != "arm64" or int(platform.mac_ver()[0].split(".")[0] or 0) < 14:
+        return "Local Core ML transcription requires Apple silicon and macOS 14 or later."
+    if not server_binary():
+        return "The local Whisper helper is missing. Rebuild SpeakrFlow with scripts/build_native.py."
+    return None
 
 
 def missing_requirement(mode):
-    """A user-facing reason local mode can't run yet, or None."""
-    if not server_binary():
-        return "whisper.cpp isn't installed. Run: brew install whisper-cpp"
-    if not model_path(mode).exists():
+    problem = runtime_requirement()
+    if problem:
+        return problem
+    if not model_path(mode).is_dir():
         return f"The local model {MODEL_FILES[mode]} hasn't been downloaded yet."
     return None
 
@@ -87,7 +73,11 @@ def kill_stale_server():
                              capture_output=True, text=True, timeout=5).stdout
     except Exception:
         cmd = ""
-    if "whisper-server" in cmd:
+    # Match both this helper and an orphan left by the previous app version.
+    if (server_binary() and cmd.startswith(server_binary() + " ")) or (
+        cmd.startswith(("/opt/homebrew/bin/whisper-server -m ", "/usr/local/bin/whisper-server -m "))
+        and str(DATA_DIR / "models") in cmd
+    ):
         logger.info("Stopping leftover whisper-server pid=%d", pid)
         try:
             os.kill(pid, signal.SIGTERM)
@@ -108,7 +98,7 @@ class LocalServer:
         inference URL. Blocks until the model is loaded."""
         path = model_path(mode)
         with self._lock:
-            if self._proc and self._proc.poll() is None and self._model == path:
+            if self._proc and not self._proc.isTerminated() and self._model == path:
                 return self._inference_url()
             problem = missing_requirement(mode)
             if problem:
@@ -122,45 +112,52 @@ class LocalServer:
 
     def _start_locked(self, path):
         self._port = _free_port()
-        cmd = [
-            server_binary(), "-m", str(path),
-            "--host", "127.0.0.1", "--port", str(self._port),
-            "-l", "auto",
-            "-t", str(max(4, min(8, (os.cpu_count() or 4) - 2))),
-        ]
-        logger.info("Starting whisper-server model=%s port=%d", path.name, self._port)
-        log = open(LOG_FILE, "ab")
-        try:
-            self._proc = subprocess.Popen(cmd, stdout=log, stderr=log,
-                                          stdin=subprocess.DEVNULL, cwd=str(DATA_DIR))
-        finally:
-            log.close()
+        # Launch Services supplies the app identity that aned uses to cache
+        # specialized graphs. Direct exec can silently send Core ML to CPU.
+        app_url = NSURL.fileURLWithPath_(str(Path(server_binary()).parents[2]))
+        options = (NSWorkspaceLaunchAsync | NSWorkspaceLaunchNewInstance | NSWorkspaceLaunchWithoutActivation
+                   | NSWorkspaceLaunchWithoutAddingToRecents)
+        arguments = {NSWorkspaceLaunchConfigurationArguments: [str(path), str(self._port), str(LOG_FILE)]}
+        logger.info("Starting Core ML Whisper model=%s port=%d", path.name, self._port)
+        self._proc, error = NSWorkspace.sharedWorkspace().launchApplicationAtURL_options_configuration_error_(
+            app_url, options, arguments, None
+        )
+        if not self._proc:
+            raise LocalWhisperError(f"Could not launch the local Whisper helper: {error}")
         self._model = path
-        PID_FILE.write_text(str(self._proc.pid))
+        PID_FILE.write_text(str(self._proc.processIdentifier()))
 
         started = time.monotonic()
         while time.monotonic() - started < STARTUP_TIMEOUT:
-            if self._proc.poll() is not None:
-                self._proc = None
+            if self._proc.isTerminated():
+                self._stop_locked()
                 raise LocalWhisperError(
                     f"whisper-server exited while loading {path.name}. See {LOG_FILE}")
             try:
-                requests.get(f"http://127.0.0.1:{self._port}/", timeout=1)
+                health = requests.get(f"http://127.0.0.1:{self._port}/health", timeout=1)
+                if health.json() != {"model": path.name, "pid": str(self._proc.processIdentifier())}:
+                    self._stop_locked()
+                    raise LocalWhisperError("Local Whisper helper identity mismatch")
                 logger.info("whisper-server ready in %.1fs", time.monotonic() - started)
                 return
-            except requests.RequestException:
+            except (requests.RequestException, ValueError):
                 time.sleep(0.2)
         self._stop_locked()
         raise LocalWhisperError(f"whisper-server didn't start within {STARTUP_TIMEOUT}s")
 
     def _stop_locked(self):
-        if self._proc and self._proc.poll() is None:
+        if self._proc and not self._proc.isTerminated():
             logger.info("Stopping whisper-server")
-            self._proc.terminate()
+            pid = self._proc.processIdentifier()
             try:
-                self._proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
+                os.kill(pid, signal.SIGTERM)
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    os.kill(pid, 0)
+                    time.sleep(0.05)
+                self._proc.forceTerminate()
+            except ProcessLookupError:
+                pass
         self._proc = None
         self._model = None
         PID_FILE.unlink(missing_ok=True)
@@ -172,32 +169,3 @@ class LocalServer:
 
 # Created at import but starts nothing until the first local transcription.
 server = LocalServer()
-
-
-def download_model(mode, progress=None):
-    """Download the model for a mode into MODELS_DIR. progress(done, total)
-    is called as bytes arrive. Writes to a .part file and renames at the end,
-    so an interrupted download never looks like a finished model."""
-    name = MODEL_FILES[mode]
-    target = model_path(mode)
-    if target.exists():
-        return target
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    part = target.with_suffix(target.suffix + ".part")
-    logger.info("Downloading local model %s", name)
-    with requests.get(_DOWNLOAD_BASE + name, stream=True, timeout=(10, 60)) as r:
-        r.raise_for_status()
-        total = int(r.headers.get("content-length") or 0)
-        done = 0
-        with open(part, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1 << 20):
-                f.write(chunk)
-                done += len(chunk)
-                if progress:
-                    progress(done, total)
-    if total and part.stat().st_size != total:
-        part.unlink(missing_ok=True)
-        raise LocalWhisperError(f"Download of {name} was incomplete")
-    part.rename(target)
-    logger.info("Downloaded local model %s", name)
-    return target

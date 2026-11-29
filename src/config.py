@@ -16,7 +16,7 @@ DEFAULTS = {
     "language": "",                          # blank = auto-detect, mixed languages OK
     "prompt": "",                            # optional context prompt for Whisper
     "mode": "multilingual",                  # "multilingual" or "english"; switch from the menu bar
-    "engine": "online",                      # "online" (provider API) or "local" (whisper.cpp)
+    "engine": "online",                      # "online" (provider API) or "local" (Core ML Whisper)
     "history_limit": 50,
 }
 
@@ -47,7 +47,7 @@ ENGINES = ("online", "local")
 
 
 def provider_for(cfg):
-    """Where to send audio: the online provider, or "local" for whisper.cpp."""
+    """Where to send audio: the online provider, or "local" for Core ML Whisper."""
     return "local" if cfg["engine"] == "local" else cfg["provider"]
 
 

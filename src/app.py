@@ -265,7 +265,7 @@ class SpeakrFlowApp(rumps.App):
             self._rebuild_menu()
         return cb
 
-    # ---------- local whisper.cpp ----------
+    # ---------- local Core ML Whisper ----------
 
     def _download_status(self):
         with self._downloads_lock:
@@ -283,14 +283,15 @@ class SpeakrFlowApp(rumps.App):
         """Download the current mode's model if needed, then load it, in the
         background so the first local recording doesn't wait for either."""
         mode = self.cfg["mode"]
-        if not local_whisper.server_binary():
-            self._error("Local mode needs whisper.cpp. In Terminal run: brew install whisper-cpp")
+        problem = local_whisper.runtime_requirement()
+        if problem:
+            self._error(problem)
             return
         with self._downloads_lock:
             if mode in self._downloads:
                 return
-            if not local_whisper.model_path(mode).exists():
-                self._downloads[mode] = "Downloading local model…"
+            self._downloads[mode] = ("Loading local model…" if local_whisper.model_path(mode).is_dir()
+                                     else "Downloading local model…")
 
         def progress(done, total):
             pct = int(done * 100 / total) if total else 0
@@ -304,11 +305,12 @@ class SpeakrFlowApp(rumps.App):
 
         def worker():
             try:
-                if not local_whisper.model_path(mode).exists():
-                    AppHelper.callAfter(self._show_download_status)
+                AppHelper.callAfter(self._show_download_status)
+                if not local_whisper.model_path(mode).is_dir():
                     local_whisper.download_model(mode, progress)
-                    AppHelper.callAfter(rumps.notification, "SpeakrFlow",
-                                        "Local model ready", "Transcription now runs on this Mac.")
+                    with self._downloads_lock:
+                        self._downloads[mode] = "Loading local model…"
+                    AppHelper.callAfter(self._show_download_status)
                 if self.cfg["engine"] == "local" and self.cfg["mode"] == mode:
                     local_whisper.server.url(mode)  # load it now, not on first use
             except Exception as e:

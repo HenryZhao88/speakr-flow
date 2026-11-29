@@ -17,7 +17,8 @@ if "py2app" in sys.argv:
     subprocess.run([sys.executable, "scripts/build_native.py"], check=True)
 
 APP = ["run.py"]
-DATA_FILES = [("native", [str(NATIVE)]), ("assets", [
+DATA_FILES = [("native", [str(NATIVE), str(NATIVE.with_name("SpeakrWhisper.app"))]), ("assets", [
+    "assets/whisper-models.json",
     "assets/menubar_icon.png",
     "assets/menubar_icon_recording.png",
 ])]

@@ -68,15 +68,15 @@ class ConfigTests(unittest.TestCase):
         cfg = config.normalize({"mode": "english", "provider": "openai"})
         self.assertEqual(config.model_for(cfg), "whisper-1")
 
-    def test_local_engine_uses_whisper_cpp_models(self):
+    def test_local_engine_uses_coreml_whisper_checkpoints(self):
         cfg = config.normalize({"engine": "bogus"})
         self.assertEqual(cfg["engine"], "online")
         self.assertEqual(config.provider_for(cfg), "groq")
         cfg = config.normalize({"engine": "local"})
         self.assertEqual(config.provider_for(cfg), "local")
-        self.assertEqual(config.model_for(cfg), "ggml-large-v3-q5_0.bin")
+        self.assertEqual(config.model_for(cfg), "openai_whisper-large-v3_947MB")
         cfg = config.normalize({"engine": "local", "mode": "english"})
-        self.assertEqual(config.model_for(cfg), "ggml-large-v3-turbo-q5_0.bin")
+        self.assertEqual(config.model_for(cfg), "openai_whisper-large-v3-v20240930_626MB")
 
 
 class HistoryTests(unittest.TestCase):

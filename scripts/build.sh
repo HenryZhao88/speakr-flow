@@ -17,6 +17,7 @@ echo "==> Building with py2app"
 
 if security find-identity -v -p codesigning | grep -qF "$SIGN_IDENTITY"; then
     echo "==> Signing with: $SIGN_IDENTITY"
+    codesign --force --sign "$SIGN_IDENTITY" dist/SpeakrFlow.app/Contents/Resources/native/SpeakrWhisper.app
     codesign --force --deep --sign "$SIGN_IDENTITY" dist/SpeakrFlow.app
 else
     echo "!! Signing identity not found: $SIGN_IDENTITY"

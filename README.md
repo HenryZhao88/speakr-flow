@@ -112,22 +112,24 @@ The mode is saved straight away and applies to the next recording.
 
 ## Local mode (no internet)
 
-Under **Engine** in the menu bar, pick **Local (on this Mac)** to run Whisper
-with [whisper.cpp](https://github.com/ggml-org/whisper.cpp) instead of Groq.
-Nothing leaves your Mac, and no API key is needed.
+Choose **Engine → Local (on this Mac)** on Apple silicon with macOS 14 or
+later. SpeakrFlow runs Whisper through a bundled WhisperKit server. Core ML
+uses CPU and Neural Engine compute units for the audio encoder and text
+decoder. Audio preprocessing runs on the CPU.
 
-- Needs `brew install whisper-cpp` once.
-- Uses the same open models Groq runs, 5-bit quantized: `large-v3` (1.1 GB) for
-  Multilingual and `large-v3-turbo` (0.6 GB) for English. The first time you
-  pick a mode in Local, its model downloads to
-  `~/Library/Application Support/SpeakrFlow/models/`, with progress shown in
-  the menu.
-- Multilingual works exactly as it does online, with the same context prompt
-  and auto-detection.
-- SpeakrFlow keeps a `whisper-server` process running with the model loaded,
-  listening only on 127.0.0.1. It uses about 1.5 GB of memory and stops when
-  you switch back to Online or quit. On an M4 a short dictation takes about
-  2–3 seconds, compared with under a second on Groq.
+- **English** loads Whisper large-v3-turbo (about 630 MB).
+- **Multilingual** loads the full Whisper large-v3 (about 950 MB) and uses the
+  same mixed-language context prompt and language settings as online mode.
+- On first use, SpeakrFlow downloads the selected Core ML model and tokenizer
+  to `~/Library/Application Support/SpeakrFlow/models/`, checks the files,
+  and loads the model in the background. Core ML specializes it for your Mac
+  on first load. Subsequent dictation works offline.
+- The server listens on loopback and keeps the selected model loaded until
+  you switch models, select Online, or quit. Building from source requires
+  Xcode with the Swift toolchain. The installed app includes the helper.
+
+The models are pinned conversions of the OpenAI checkpoints published in
+[WhisperKit's Core ML model repository](https://huggingface.co/argmaxinc/whisperkit-coreml).
 
 The **Context prompt** is not an instruction. Whisper reads it as text that came
 just before your recording and carries on in the same style. Use it for
